@@ -19,7 +19,10 @@ const uploadDocumentSchema = z.object({
   name: z.string().min(1).max(255),
   mimeType: z.string().min(1).max(255),
   fileSize: z.number().int().nonnegative(),
-  dataUrl: z.string().startsWith("data:"),
+});
+
+const finalizeUploadedDocumentSchema = uploadDocumentSchema.extend({
+  storagePath: z.string().min(1).max(1024),
   textContent: z.string().optional(),
 });
 
@@ -56,16 +59,6 @@ function getSourceTypeFromName(name: string) {
 function createStoragePath(projectId: string, fileName: string) {
   const sanitizedFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "-");
   return `projects/${projectId}/${crypto.randomUUID()}-${sanitizedFileName}`;
-}
-
-function dataUrlToUint8Array(dataUrl: string) {
-  const base64 = dataUrl.split(",")[1];
-
-  if (!base64) {
-    throw new Error("Invalid file payload");
-  }
-
-  return Uint8Array.from(Buffer.from(base64, "base64"));
 }
 
 async function extractDocumentText({
@@ -152,6 +145,20 @@ async function attachSignedUrl<T extends { storageBucket: string; storagePath: s
     ...item,
     accessUrl: data.signedUrl,
   };
+}
+
+async function getOwnedProjectOrThrow(userId: string, projectId: string) {
+  const [selectedProject] = await db
+    .select()
+    .from(project)
+    .where(and(eq(project.id, projectId), eq(project.userId, userId)))
+    .limit(1);
+
+  if (!selectedProject) {
+    throw new Error("Project not found");
+  }
+
+  return selectedProject;
 }
 
 export const appRouter = router({
@@ -253,7 +260,7 @@ export const appRouter = router({
 
       return Promise.all(hydratedDocuments.map(attachSignedUrl));
     }),
-  uploadProjectDocuments: protectedProcedure
+  createProjectDocumentUploadUrls: protectedProcedure
     .input(
       z.object({
         projectId: z.string().uuid(),
@@ -261,15 +268,50 @@ export const appRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const [selectedProject] = await db
-        .select()
-        .from(project)
-        .where(and(eq(project.id, input.projectId), eq(project.userId, ctx.session.user.id)))
-        .limit(1);
+      const selectedProject = await getOwnedProjectOrThrow(ctx.session.user.id, input.projectId);
+      const storageBucket = env.SUPABASE_STORAGE_BUCKET;
 
-      if (!selectedProject) {
-        throw new Error("Project not found");
-      }
+      return Promise.all(input.files.map(async (file) => {
+        const sourceType = getSourceTypeFromName(file.name);
+        const validatedSourceType = documentSourceTypeSchema.safeParse(sourceType);
+
+        if (!validatedSourceType.success) {
+          throw new Error(`Unsupported file type for ${file.name}`);
+        }
+
+        const storagePath = createStoragePath(selectedProject.id, file.name);
+        const storageUrl = `${env.SUPABASE_URL}/storage/v1/object/${storageBucket}/${storagePath}`;
+        const { data, error } = await supabaseAdmin.storage
+          .from(storageBucket)
+          .createSignedUploadUrl(storagePath);
+
+        if (error) {
+          throw new Error(error.message);
+        }
+
+        return {
+          name: file.name,
+          mimeType: file.mimeType,
+          fileSize: file.fileSize,
+          sourceType: validatedSourceType.data,
+          storageBucket,
+          storagePath,
+          storageUrl,
+          signedUrl: data.signedUrl,
+          token: data.token,
+        };
+      }));
+    }),
+  completeProjectDocumentUploads: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().uuid(),
+        files: z.array(finalizeUploadedDocumentSchema).min(1).max(10),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const selectedProject = await getOwnedProjectOrThrow(ctx.session.user.id, input.projectId);
+      const storageBucket = env.SUPABASE_STORAGE_BUCKET;
 
       const documentsToCreate = await Promise.all(input.files.map(async (file) => {
         const sourceType = getSourceTypeFromName(file.name);
@@ -279,25 +321,16 @@ export const appRouter = router({
           throw new Error(`Unsupported file type for ${file.name}`);
         }
 
-        const storagePath = createStoragePath(selectedProject.id, file.name);
-        const storageBucket = env.SUPABASE_STORAGE_BUCKET;
-        const storageUrl = `${env.SUPABASE_URL}/storage/v1/object/${storageBucket}/${storagePath}`;
-        const fileBytes = dataUrlToUint8Array(file.dataUrl);
-        const extractedTextContent = await extractDocumentText({
-          sourceType: validatedSourceType.data,
-          fileBytes,
-        });
-
-        const { error } = await supabaseAdmin.storage
-          .from(storageBucket)
-          .upload(storagePath, fileBytes, {
-            contentType: file.mimeType,
-            upsert: false,
-          });
-
-        if (error) {
-          throw new Error(error.message);
+        if (!file.storagePath.startsWith(`projects/${selectedProject.id}/`)) {
+          throw new Error(`Invalid storage path for ${file.name}`);
         }
+
+        const storageUrl = `${env.SUPABASE_URL}/storage/v1/object/${storageBucket}/${file.storagePath}`;
+        const extractedTextContent = await extractDocumentTextFromStorage({
+          sourceType: validatedSourceType.data,
+          storageBucket,
+          storagePath: file.storagePath,
+        });
 
         return {
           id: createId(),
@@ -308,7 +341,7 @@ export const appRouter = router({
           sourceType: validatedSourceType.data,
           mimeType: file.mimeType,
           storageBucket,
-          storagePath,
+          storagePath: file.storagePath,
           storageUrl,
           textContent: normalizeOptionalText(file.textContent) ?? extractedTextContent,
           fileSize: file.fileSize,

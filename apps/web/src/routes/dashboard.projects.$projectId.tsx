@@ -13,6 +13,7 @@ import { useRef } from "react";
 import { toast } from "sonner";
 
 import { PdfViewer } from "@/components/pdf-viewer";
+import { supabase } from "@/utils/supabase";
 import { queryClient, trpc } from "@/utils/trpc";
 
 export const Route = createFileRoute("/dashboard/projects/$projectId")({
@@ -48,8 +49,8 @@ function ProjectWorkspaceRoute() {
     trpc.getProjectById.queryOptions({ projectId }),
   );
 
-  const uploadDocuments = useMutation(
-    trpc.uploadProjectDocuments.mutationOptions({
+  const completeUploadedDocuments = useMutation(
+    trpc.completeProjectDocumentUploads.mutationOptions({
       onSuccess: async (documents) => {
         const activeDocumentId = documents[0]?.id;
         await queryClient.invalidateQueries();
@@ -63,6 +64,13 @@ function ProjectWorkspaceRoute() {
           });
         }
       },
+      onError: (error) => {
+        toast.error(error.message);
+      },
+    }),
+  );
+  const createUploadUrls = useMutation(
+    trpc.createProjectDocumentUploadUrls.mutationOptions({
       onError: (error) => {
         toast.error(error.message);
       },
@@ -138,12 +146,50 @@ function ProjectWorkspaceRoute() {
         </Card>
 
         <UploadPanel
-          isUploading={uploadDocuments.isPending}
+          isUploading={
+            createUploadUrls.isPending || completeUploadedDocuments.isPending
+          }
           onUpload={async (files) => {
             const payload = await Promise.all(files.map(readFileForUpload));
-            uploadDocuments.mutate({
+            const uploadTargets = await createUploadUrls.mutateAsync({
               projectId,
-              files: payload,
+              files: payload.map((file) => ({
+                name: file.name,
+                mimeType: file.mimeType,
+                fileSize: file.fileSize,
+              })),
+            });
+
+            await Promise.all(
+              payload.map(async (file, index) => {
+                const target = uploadTargets[index];
+
+                if (!target) {
+                  throw new Error(`Missing upload target for ${file.name}`);
+                }
+
+                const { error } = await supabase.storage
+                  .from(target.storageBucket)
+                  .uploadToSignedUrl(target.storagePath, target.token, file.file, {
+                    contentType: file.mimeType,
+                    upsert: false,
+                  });
+
+                if (error) {
+                  throw new Error(error.message);
+                }
+              }),
+            );
+
+            await completeUploadedDocuments.mutateAsync({
+              projectId,
+              files: payload.map((file, index) => ({
+                name: file.name,
+                mimeType: file.mimeType,
+                fileSize: file.fileSize,
+                storagePath: uploadTargets[index]?.storagePath ?? "",
+                textContent: file.textContent,
+              })),
             });
           }}
         />
@@ -415,17 +461,16 @@ function DocumentViewer({ document }: { document: ProjectDocument }) {
 
 async function readFileForUpload(file: File) {
   const sourceType = getSourceType(file.name);
-  const dataUrl = await readFileAsDataUrl(file);
   const textContent =
     sourceType === "txt" || sourceType === "md"
       ? await readFileAsText(file)
       : undefined;
 
   return {
+    file,
     name: file.name,
     mimeType: file.type || "application/octet-stream",
     fileSize: file.size,
-    dataUrl,
     textContent,
   };
 }
@@ -456,15 +501,6 @@ function readFileAsText(file: File) {
     reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
     reader.onload = () => resolve(String(reader.result));
     reader.readAsText(file);
-  });
-}
-
-function readFileAsDataUrl(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.onload = () => resolve(String(reader.result));
-    reader.readAsDataURL(file);
   });
 }
 
