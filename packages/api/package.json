@@ -14,9 +14,12 @@
     "@anchor/auth": "workspace:*",
     "@anchor/db": "workspace:*",
     "@anchor/env": "workspace:*",
+    "@supabase/supabase-js": "^2.57.4",
     "@trpc/client": "catalog:",
     "@trpc/server": "catalog:",
     "dotenv": "catalog:",
+    "drizzle-orm": "^0.45.1",
+    "mammoth": "^1.10.0",
     "zod": "catalog:"
   },
   "devDependencies": {
